@@ -1,7 +1,6 @@
 name: Android package checks
 on: workflow_dispatch
-permissions:
-  contents: read
+permissions: {}
 concurrency:
   group: android-checks
   cancel-in-progress: false
@@ -12,28 +11,77 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
-      - name: Require a pinned source revision
+      - name: Verify the temporary source snapshot
+        shell: python -I {0}
         env:
-          REVISION: ${{ secrets.SOURCE_REVISION }}
-        run: '[[ "$REVISION" =~ ^[0-9a-f]{40}$ ]]'
-      - name: Check out the approved source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          repository: mywinc/my_winc_android
-          ref: ${{ secrets.SOURCE_REVISION }}
-          ssh-key: ${{ secrets.SOURCE_READ_KEY }}
-          ssh-strict: true
-          fetch-depth: 1
-          persist-credentials: false
-      - name: Check the revision and archived inputs
-        id: inputs
-        env:
-          REVISION: ${{ secrets.SOURCE_REVISION }}
+          SOURCE_ARCHIVE: ${{ secrets.SOURCE_ARCHIVE }}
+          SOURCE_TREE: ${{ secrets.SOURCE_TREE }}
         run: |
-          test "$(git rev-parse HEAD)" = "$REVISION"
+          import os, re, shutil, subprocess, tarfile, urllib.parse, urllib.request
+          from pathlib import Path
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+
+          def git(*args):
+              result = subprocess.run(["git", "-c", "core.autocrlf=false", *args],
+                                      capture_output=True, check=True)
+              return result.stdout.strip().decode("ascii")
+
+          phase = "source settings"
+          try:
+              url = os.environ.pop("SOURCE_ARCHIVE").strip()
+              tree = os.environ.pop("SOURCE_TREE").strip()
+              parsed = urllib.parse.urlsplit(url)
+              match = re.fullmatch(r"/mywinc/my_winc_android/legacy\.tar\.gz/([a-f0-9]{40})", parsed.path)
+              if (parsed.scheme != "https" or parsed.netloc != "codeload.github.com" or not match
+                      or not parsed.query or parsed.fragment or not re.fullmatch("[a-f0-9]{40}", tree)):
+                  raise ValueError()
+              phase = "archive download"
+              if any(Path.cwd().iterdir()):
+                  raise ValueError()
+              executable = []
+              size = 0
+              with urllib.request.build_opener(NoRedirect).open(url, timeout=90) as response:
+                  with tarfile.open(fileobj=response, mode="r|gz") as archive:
+                      phase = "archive identity"
+                      if archive.pax_headers.get("comment") != match[1]:
+                          raise ValueError()
+                      phase = "archive extraction"
+                      for entry in archive:
+                          parts = entry.name.split("/")
+                          if (not (entry.isdir() or entry.isreg()) or "\\" in entry.name or ":" in entry.name
+                                  or any(p in ("", ".", "..") or p.lower() == ".git" for p in parts)):
+                              raise ValueError()
+                          if entry.isdir():
+                              continue
+                          size += entry.size
+                          if len(parts) < 2 or size > 512 * 1024**2:
+                              raise ValueError()
+                          path = Path(*parts[1:])
+                          path.parent.mkdir(parents=True, exist_ok=True)
+                          with archive.extractfile(entry) as src, path.open("xb") as dst:
+                              shutil.copyfileobj(src, dst)
+                          if entry.mode & 0o111:
+                              executable.append(path.as_posix())
+                              path.chmod(0o755)
+              phase = "Git tree verification"
+              git("init", "-q")
+              git("add", "-f", "--", ".")
+              if executable:
+                  git("update-index", "--chmod=+x", "--", *executable)
+              if git("write-tree") != tree:
+                  raise ValueError()
+          except Exception as exc:
+              raise SystemExit(f"Failed during {phase} ({type(exc).__name__})") from None
+          print("Verified the commit ID and complete Git tree.")
+      - name: Check archived inputs and JavaScript
+        id: inputs
+        run: |
           python3 tools/dependencies.py >/dev/null 2>&1
           python3 tools/verify_maven.py >/dev/null 2>&1
-          for asset in app/src/main/assets/*.js; do node --check "$asset" >/dev/null 2>&1; done
+          for asset in app/src/main/assets/*.js app/src/androidTest/assets/*.js; do node --check "$asset" >/dev/null 2>&1; done
       - name: Prepare JDK 17, Gradle and Android 35
         run: |
           echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
