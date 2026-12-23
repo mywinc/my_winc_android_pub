@@ -1,0 +1,70 @@
+name: Android package checks
+on: workflow_dispatch
+permissions:
+  contents: read
+concurrency:
+  group: android-checks
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.repository == 'mywinc/my_winc_android_pub' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Require a pinned source revision
+        env:
+          REVISION: ${{ secrets.SOURCE_REVISION }}
+        run: '[[ "$REVISION" =~ ^[0-9a-f]{40}$ ]]'
+      - name: Check out the approved source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: mywinc/my_winc_android
+          ref: ${{ secrets.SOURCE_REVISION }}
+          ssh-key: ${{ secrets.SOURCE_READ_KEY }}
+          ssh-strict: true
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Check the revision and archived inputs
+        id: inputs
+        env:
+          REVISION: ${{ secrets.SOURCE_REVISION }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$REVISION"
+          python3 tools/dependencies.py >/dev/null 2>&1
+          python3 tools/verify_maven.py >/dev/null 2>&1
+          for asset in app/src/main/assets/*.js; do node --check "$asset" >/dev/null 2>&1; done
+      - name: Prepare JDK 17, Gradle and Android 35
+        run: |
+          echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"
+          echo "GRADLE_USER_HOME=$RUNNER_TEMP/gradle-home" >> "$GITHUB_ENV"
+          curl -fLsS --retry 4 https://services.gradle.org/distributions/gradle-8.13-bin.zip -o "$RUNNER_TEMP/gradle.zip"
+          echo "20f1b1176237254a6fc204d8434196fa11a4cfb387567519c61556e8710aed78  $RUNNER_TEMP/gradle.zip" | sha256sum -c
+          unzip -q "$RUNNER_TEMP/gradle.zip" -d "$RUNNER_TEMP"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-35' 'build-tools;35.0.0' 'platform-tools' >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends openssh-server clangd >/dev/null
+      - name: Prepare isolated loopback SSH tests
+        id: fixture
+        run: bash tools/ssh-fixture.sh >/dev/null 2>&1
+      - name: Run unit tests and build the unsigned APK
+        run: |
+          "$RUNNER_TEMP/gradle-8.13/bin/gradle" --offline --no-daemon --console=plain --dependency-verification strict :app:testDebugUnitTest :app:assembleRelease >/dev/null 2>&1
+          python3 - <<'PY'
+          import pathlib, xml.etree.ElementTree as ET
+          reports = [ET.parse(p).getroot() for p in pathlib.Path('app/build/test-results/testDebugUnitTest').glob('TEST-*.xml')]
+          count, skipped, failures, errors = [sum(int(r.get(k, 0)) for r in reports) for k in ('tests', 'skipped', 'failures', 'errors')]
+          print(f'Passed {count-skipped-failures-errors}, skipped {skipped}, failures {failures}, errors {errors}')
+          if count <= skipped or failures or errors:
+              raise SystemExit(1)
+          PY
+      - name: Check packaged assets without signing or uploading
+        run: |
+          apk=app/build/outputs/apk/release/app-release-unsigned.apk
+          test -s "$apk"
+          python3 tools/inspect-apk.py "$apk" >/dev/null 2>&1
+          echo "Verified unsigned APK ($(stat -c %s "$apk") bytes)"
+      - name: Stop the temporary SSH servers
+        if: always() && steps.fixture.outcome == 'success'
+        run: bash tools/ssh-fixture.sh stop >/dev/null 2>&1
