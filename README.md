@@ -30,3 +30,9 @@ python3 -I -B ci/release.py "$tag" --state "$state"
 ```bash
 python3 -I -B ci/release.py "$tag" --attempt 2 --state "$state+ci.2"
 ```
+
+### 可选的离线签名
+
+获得离线签名授权后，可在同一台受信任的 Linux 发布机上对已验证的套件执行签名。设置 `MYWINC_ANDROID_TOOLS` 指向官方 Android SDK 的 `build-tools/35.0.0` 目录。`MYWINC_ANDROID_KEYSTORE`、`MYWINC_ANDROID_STORE_PASS_FILE`、`MYWINC_ANDROID_KEY_PASS_FILE` 分别指定密钥库、库口令文件、密钥口令文件的绝对路径，仅当前用户可读。若库中有多个条目，另设 `MYWINC_ANDROID_ALIAS`。不要把口令内容写进命令行。
+
+在上面的命令末尾加 `--sign-android`，并使用原状态目录。脚本会核验包名、版本、对齐和正式证书指纹，再次核对私仓可见性和每个上传附件的摘要，确认已发布后清理公仓密文和本地传输密钥。公仓工作流不会调用签名脚本。
