@@ -1,0 +1,198 @@
+"""Run Android checks without sending source excerpts or raw tool logs to public CI."""
+import hashlib
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+import zipfile
+
+
+GRADLE_SHA256 = "20f1b1176237254a6fc204d8434196fa11a4cfb387567519c61556e8710aed78"
+ROOT = Path(__file__).resolve().parents[1]
+PHASE = "runner setup"
+
+
+def stage(label):
+    global PHASE
+    PHASE = label
+    print(f"Checking {label}", flush=True)
+
+
+def run(*args, extra=None, timeout=600):
+    # Child commands never write directly to the Actions log or workflow metadata.
+    env = os.environ.copy()
+    for key in ("GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_PATH", "GITHUB_STEP_SUMMARY",
+                "GITHUB_STATE", "ACTIONS_RUNTIME_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
+        env.pop(key, None)
+    env.update(extra or {})
+    with tempfile.TemporaryFile() as output:
+        subprocess.run(args, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
+                       check=True, env=env, timeout=timeout)
+        output.seek(0)
+        return output.read(1024 * 1024)
+
+
+def digest(path):
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def inputs():
+    tag = os.environ["GITHUB_REF_NAME"]
+    if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-rc\.[0-9]+)?", tag):
+        raise ValueError()
+    text = Path("app/build.gradle").read_text(encoding="utf-8")
+    versions = re.findall(r"""(?m)^\s*versionName\s+['"]([^'"]+)['"]\s*$""", text)
+    codes = re.findall(r"(?m)^\s*versionCode\s+([1-9][0-9]*)\s*$", text)
+    commit = (ROOT / "source.sha").read_text(encoding="ascii").strip()
+    if versions != [tag[1:]] or len(codes) != 1 or not re.fullmatch("[0-9a-f]{40}", commit):
+        raise ValueError()
+    return tag[1:], codes[0], commit
+
+
+def windows(temp, java):
+    stage("Windows command dependencies")
+    classes = temp / "command-tests"
+    run(sys.executable, "-I", "tools/dependencies.py", "--test-jars", classes)
+    src = Path("app/src/main/java/org/mywinc/android")
+    tests = Path("app/src/test/java/org/mywinc/android")
+    stage("Windows Java compilation")
+    run(java / "javac.exe", "-encoding", "UTF-8", "-d", classes, "-cp", classes / "*",
+        src / "Workspace.java", src / "Paths.java", src / "Commands.java",
+        src / "ProxySettings.java", tests / "CommandsTest.java", tests / "ProxySettingsTest.java")
+    stage("Windows command and proxy tests")
+    result = run(java / "java.exe", "-Dfile.encoding=UTF-8", "-cp", f"{classes};{classes}/*",
+                 "org.junit.runner.JUnitCore", "org.mywinc.android.CommandsTest",
+                 "org.mywinc.android.ProxySettingsTest")
+    if not re.search(rb"OK \([1-9][0-9]* tests?\)", result):
+        raise ValueError()
+
+
+def prepare(temp, sdk):
+    stage("Gradle distribution")
+    archive = temp / "gradle.zip"
+    run("curl", "-fLsS", "--retry", "4", "https://services.gradle.org/distributions/gradle-8.13-bin.zip",
+        "-o", archive)
+    if digest(archive) != GRADLE_SHA256:
+        raise ValueError()
+    run("unzip", "-q", archive, "-d", temp)
+    archive.unlink()
+    stage("offline dependencies and JavaScript")
+    for folder in ("main", "androidTest"):
+        files = list(Path(f"app/src/{folder}/assets").glob("*.js"))
+        if not files:
+            raise ValueError()
+        for path in files:
+            run("node", "--check", path)
+    run(sys.executable, "-I", "tools/dependencies.py")
+    run(sys.executable, "-I", "tools/verify_maven.py")
+    stage("Android SDK and test prerequisites")
+    run(sdk, "platforms;android-35", "build-tools;35.0.0", "platform-tools")
+    run("sudo", "-n", "apt-get", "update", "-qq")
+    run("sudo", "-n", "apt-get", "install", "-y", "--no-install-recommends", "openssh-server", "clangd")
+    run("clangd", "--version")
+
+
+def check_reports():
+    reports = [ET.parse(p).getroot() for p in Path("app/build/test-results/testDebugUnitTest").glob("TEST-*.xml")]
+    counts = [sum(int(report.get(field, "0")) for report in reports)
+              for field in ("tests", "skipped", "failures", "errors")]
+    total, skipped, failed, errors = counts
+    if total <= skipped or failed or errors:
+        raise ValueError()
+    print(f"Passed {total-skipped} unit tests, skipped {skipped}", flush=True)
+
+
+def exercise(temp, home, sdk):
+    stage("loopback SSH fixture")
+    # Do not export private test paths into the public runner's GITHUB_ENV.
+    fixture = temp / "ssh-fixture.env"
+    run("bash", "tools/ssh-fixture.sh", extra={"GITHUB_ENV": str(fixture)})
+    keys = {"FIXTURE", "KEY", "ROOT", "USER", "PORT", "FINGERPRINT", "JUMP_PORT", "JUMP_FINGERPRINT"}
+    env = dict(line.split("=", 1) for line in fixture.read_text(encoding="utf-8").splitlines())
+    if set(env) != {"MYWINC_SSH_" + key for key in keys}:
+        raise ValueError()
+    try:
+        stage("offline release build and unit tests")
+        run(temp / "gradle-8.13/bin/gradle", "--offline", "--no-daemon", "--console=plain", "--continue",
+            "--dependency-verification", "strict", ":app:testDebugUnitTest", ":app:assembleDebug",
+            ":app:assembleDebugAndroidTest", ":app:assembleRelease", extra=env, timeout=1000)
+        check_reports()
+        stage("API 35 emulator")
+        shutil.rmtree(temp / "gradle-8.13")
+        shutil.rmtree(temp / "mywinc-gradle")
+        # The emulator needs free space for its data partition. This Java job never uses the NDK.
+        if home == Path("/usr/local/lib/android/sdk") and (home / "ndk").is_dir():
+            run("sudo", "-n", "rm", "-rf", "--", home / "ndk")
+        run("sudo", "-n", "chown", str(os.getuid()), "/dev/kvm")
+        run(sdk, "emulator", "system-images;android-35;google_apis;x86_64")
+        stage("phone, tablet, rotation, SSH and assistant tests")
+        run("bash", "tools/emulator.sh", extra=env, timeout=1080)
+    finally:
+        run("bash", "tools/ssh-fixture.sh", "stop", extra=env)
+        fixture.unlink(missing_ok=True)
+
+
+def bundle(home, version, code, commit):
+    stage("unsigned APK identity and packaged assets")
+    dist = Path("dist")
+    dist.mkdir()
+    apk = dist / "unsigned.apk"
+    shutil.copyfile("app/build/outputs/apk/release/app-release-unsigned.apk", apk)
+    run(sys.executable, "-I", "tools/inspect-apk.py", apk)
+    info = run(home / "build-tools/35.0.0/aapt", "dump", "badging", apk).decode("utf-8", "replace")
+    identity = f"package: name='org.mywinc.android' versionCode='{code}' versionName='{version}'"
+    if not info.startswith(identity):
+        raise ValueError()
+    stage("notices, tablet previews and checksums")
+    for source in ("dependencies.json", "generated/assets/NOTICES.txt", "LICENSE", "gradle/verification-metadata.xml"):
+        shutil.copy(source, dist)
+    screens = ("landscape", "assistant", "portrait", "narrow", "restored", "themes", "theme-light", "theme-dark")
+    with zipfile.ZipFile(dist / "tablet-preview.zip", "x", zipfile.ZIP_DEFLATED) as previews:
+        for screen in screens:
+            path = Path(f"screenshots/pad-{screen}.png")
+            with path.open("rb") as stream:
+                if stream.read(8) != b"\x89PNG\r\n\x1a\n":
+                    raise ValueError()
+            previews.write(path, path.name)
+    (dist / "commit.txt").write_text(commit + "\n", encoding="ascii")
+    sums = "".join(f"{digest(path)}  {path.name}\n" for path in sorted(dist.iterdir()))
+    (dist / "SHA256SUMS").write_text(sums, encoding="ascii")
+    print("Verified unsigned package. Signing and publication are separate.", flush=True)
+
+
+def main():
+    if os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted" or any(
+        os.environ.get(key) for key in ("KEY_JKS", "STORE_PASSWORD", "KEY_PASSWORD",
+                                        "TRANSFER_KEY", "SOURCE_ARCHIVE", "SOURCE_TREE")
+    ):
+        raise ValueError()
+    os.chdir(ROOT / "work")
+    temp = Path(os.environ["RUNNER_TEMP"])
+    java = Path(os.environ["JAVA_HOME_17_X64"]) / "bin"
+    stage("tag and application version")
+    metadata = inputs()
+    if sys.argv[1:] == ["windows"] and os.name == "nt":
+        windows(temp, java)
+    elif sys.argv[1:] == ["build"] and sys.platform == "linux":
+        home = Path(os.environ["ANDROID_HOME"])
+        sdk = home / "cmdline-tools/latest/bin/sdkmanager"
+        os.environ["JAVA_HOME"] = str(java.parent)
+        os.environ["PATH"] = str(java) + os.pathsep + os.environ["PATH"]
+        os.environ["GRADLE_USER_HOME"] = str(temp / "mywinc-gradle")
+        prepare(temp, sdk)
+        exercise(temp, home, sdk)
+        bundle(home, *metadata)
+    else:
+        raise ValueError()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        raise SystemExit(f"Failed during {PHASE}") from None
