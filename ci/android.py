@@ -42,7 +42,7 @@ def digest(path):
 
 
 def inputs():
-    tag = os.environ["GITHUB_REF_NAME"]
+    tag = os.environ["GITHUB_REF_NAME"].split("+", 1)[0]
     if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-rc\.[0-9]+)?", tag):
         raise ValueError()
     text = Path("app/build.gradle").read_text(encoding="utf-8")
