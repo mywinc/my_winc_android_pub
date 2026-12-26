@@ -14,7 +14,7 @@
 
 ### 维护者操作
 
-在同级目录检出两个仓库，将复核过的私仓提交打上版本标签并推送。使用配置好系统 pm 代理、gitas、GnuPG 和 Python 3 的 Linux 发布机，在公仓的干净 main 分支操作。确认工作流已与远端同步，设置 `MYWINC_GITAS_ACCOUNT` 和 `tag` 后执行以下命令。
+在同级目录检出两个仓库，将复核过的私仓提交打上版本标签并推送。使用配置好系统 pm 代理、gitas、GnuPG 和 Python 3.8 以上版本的 Linux 发布机，在公仓的干净 main 分支操作。确认工作流已与远端同步，设置 `MYWINC_GITAS_ACCOUNT` 和 `tag` 后执行以下命令。
 
 ```bash
 state="$HOME/.local/state/mywinc-release/$(basename "$PWD")/$tag"
@@ -33,6 +33,23 @@ python3 -I -B ci/release.py "$tag" --attempt 2 --state "$state+ci.2"
 
 ### 可选的离线签名
 
-获得离线签名授权后，可在同一台受信任的 Linux 发布机上对已验证的套件执行签名。设置 `MYWINC_ANDROID_TOOLS` 指向官方 Android SDK 的 `build-tools/35.0.0` 目录。`MYWINC_ANDROID_KEYSTORE`、`MYWINC_ANDROID_STORE_PASS_FILE`、`MYWINC_ANDROID_KEY_PASS_FILE` 分别指定密钥库、库口令文件、密钥口令文件的绝对路径，仅当前用户可读。若库中有多个条目，另设 `MYWINC_ANDROID_ALIAS`。不要把口令内容写进命令行。
+获得离线签名授权后，可在装有 JDK 17 的受信任 Linux 发布机上对已验证的套件执行签名。先从同级私仓的指定提交读取版本名和版本代码，核对 APK，再用 keytool 检查密钥库中的证书指纹。设置 `MYWINC_ANDROID_TOOLS` 指向官方 Android SDK 的 `build-tools/35.0.0` 目录。`MYWINC_ANDROID_KEYSTORE`、`MYWINC_ANDROID_STORE_PASS_FILE`、`MYWINC_ANDROID_KEY_PASS_FILE` 分别指定密钥库、库口令文件、密钥口令文件的绝对路径，仅当前用户可读。若库中有多个条目，另设 `MYWINC_ANDROID_ALIAS`。不要把口令内容写进命令行。
 
 在上面的命令末尾加 `--sign-android`，并使用原状态目录。脚本会核验包名、版本、对齐和正式证书指纹，再次核对私仓可见性和每个上传附件的摘要，确认已发布后清理公仓密文和本地传输密钥。公仓工作流不会调用签名脚本。
+
+### 发布中断后的核对
+
+请在同一台发布机上调度同一仓库。脚本会在写入临时配置时加锁，其他机器不共享这把锁。若推送成功后丢失运行编号，用同一状态目录再次运行 `ci/release.py` 即可按两边的标签、提交和工作流查找唯一运行记录。没有匹配记录时会停止，不会再推标签。
+
+已完成构建后，可用原状态目录执行只读检查。该命令不下载、不签名、不上传，也不清理文件。
+
+```bash
+run=$(cat "$state/run.id")
+python3 -I -B ci/publish.py "$tag" "$run" --state "$state" --check-only
+```
+
+已找到本次草稿时，继续使用原发布命令。恢复时只上传缺少的附件，已有附件的大小、摘要或草稿身份不符会停止。若创建请求的结果始终不明，请先到私仓确认没有同名草稿或发布，再将上面的 `--check-only` 换成 `--retry-create`，允许一次创建请求。Android 还需保留 `--sign-android`。完成后再运行原发布命令，复核私仓并清理密文。
+
+### 测试发布工具
+
+在 Actions 的手动检查中选择 `release-tools`，验证调度、断点恢复和发布检查。该任务只使用临时测试数据，无需私仓源码、发布证书或写入权限。
