@@ -22,7 +22,33 @@ def stage(label):
     print(f"Checking {label}", flush=True)
 
 
-def run(*args, extra=None, timeout=600):
+def emulator_diagnostics(report):
+    # Report a bounded set of categories and test line numbers, never raw
+    # exceptions, paths, screenshots, user data or emulator output.
+    for label, marker in (
+        ("phone themes passed", b"Theme checks passed on phone"),
+        ("tablet themes passed", b"Theme checks passed on pad"),
+        ("phone complete", b"MYWINC_SMOKE_OK"),
+        ("tablet complete", b"MYWINC_TABLET_OK"),
+        ("phone theme", b"Phone theme "), ("tablet theme", b"Tablet theme "),
+        ("color format", b"Expected an opaque"), ("color contrast", b" contrast "),
+        ("sample color", b"sample "), ("swatch", b"ANSI preview"),
+        ("selection", b"active card"), ("viewport", b"outside scroll viewport"),
+        ("navigation", b"jump to "), ("focus", b"lost focus"),
+        ("horizontal overflow", b"horizontal overflow"), ("clipped", b"clipped theme"),
+        ("keyboard", b"keyboard focus"), ("terminal", b"xterm "),
+        ("timeout", b"Timed out waiting"), ("JavaScript type", b"TypeError:"),
+        ("JavaScript reference", b"ReferenceError:"), ("screenshot", b"Missing screenshot:"),
+    ):
+        if marker in report:
+            print("Emulator check:", label, flush=True)
+    for name, line in re.findall(rb"(SmokeRunner|TabletChecks)\.java:(\d{1,4})\)", report)[:6]:
+        print("Location", "phone" if name == b"SmokeRunner" else "tablet", int(line), flush=True)
+    for line, column in re.findall(rb"<anonymous>:(\d{1,4}):(\d{1,4})", report)[:6]:
+        print(f"Location JS {int(line)}:{int(column)}", flush=True)
+
+
+def run(*args, extra=None, timeout=600, diagnose=None):
     # Child commands never write directly to the Actions log or workflow metadata.
     env = os.environ.copy()
     for key in ("GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_PATH", "GITHUB_STEP_SUMMARY",
@@ -30,10 +56,14 @@ def run(*args, extra=None, timeout=600):
         env.pop(key, None)
     env.update(extra or {})
     with tempfile.TemporaryFile() as output:
-        subprocess.run(args, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
-                       check=True, env=env, timeout=timeout)
+        proc = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
+                              env=env, timeout=timeout)
         output.seek(0)
-        return output.read(1024 * 1024)
+        report = output.read(1024 * 1024)
+        if proc.returncode and diagnose:
+            diagnose(report)
+        proc.check_returncode()
+        return report
 
 
 def digest(path):
@@ -137,7 +167,8 @@ def exercise(temp, home, sdk, *, themes=False):
         run("sudo", "-n", "chown", str(os.getuid()), "/dev/kvm")
         run(sdk, "emulator", "system-images;android-35;google_apis;x86_64")
         stage("phone, tablet, rotation, SSH and assistant tests")
-        report = run("bash", "tools/emulator.sh", extra=env, timeout=1080)
+        report = run("bash", "tools/emulator.sh", extra=env, timeout=1080,
+                     diagnose=emulator_diagnostics if themes else None)
         if themes:
             stage("theme coverage on both devices")
             # Limit public output to the two device labels and their preset counts.
