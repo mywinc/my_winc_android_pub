@@ -6,7 +6,7 @@ on:
       scope:
         description: Select the checks to run
         type: choice
-        options: [android-package, release-tools]
+        options: [android-package, android-themes, release-tools]
         required: true
         default: android-package
 permissions: {}
@@ -29,11 +29,12 @@ jobs:
         run: python3 -I -B -m unittest discover -s ci -p 'test_*.py' -v
 
   verify:
-    if: inputs.scope != 'release-tools' && github.repository == 'mywinc/my_winc_android_pub' && github.ref == 'refs/heads/main'
+    if: inputs.scope == 'android-package' && github.repository == 'mywinc/my_winc_android_pub' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
-      - name: Verify the temporary source snapshot
+      - &snapshot
+        name: Verify the temporary source snapshot
         shell: python -I {0}
         env:
           SOURCE_ARCHIVE: ${{ secrets.SOURCE_ARCHIVE }}
@@ -61,6 +62,12 @@ jobs:
                       or not parsed.query or parsed.fragment or not re.fullmatch("[a-f0-9]{40}", tree)):
                   raise ValueError()
               phase = "archive download"
+              # The emulator job checks out its public test driver first.
+              # Keep those files out of the verified private source tree.
+              themes = os.environ["GITHUB_JOB"] == "themes"
+              if themes:
+                  Path("work").mkdir()
+                  os.chdir("work")
               if any(Path.cwd().iterdir()):
                   raise ValueError()
               executable = []
@@ -95,6 +102,9 @@ jobs:
                   git("update-index", "--chmod=+x", "--", *executable)
               if git("write-tree") != tree:
                   raise ValueError()
+              if themes:
+                  with Path("../source.sha").open("x", encoding="ascii") as identity:
+                      identity.write(match[1] + "\n")
           except Exception as exc:
               raise SystemExit(f"Failed during {phase} ({type(exc).__name__})") from None
           print("Verified the commit ID and complete Git tree.")
@@ -138,3 +148,17 @@ jobs:
       - name: Stop the temporary SSH servers
         if: always() && steps.fixture.outcome == 'success'
         run: bash tools/ssh-fixture.sh stop >/dev/null 2>&1
+
+  themes:
+    if: inputs.scope == 'android-themes' && github.repository == 'mywinc/my_winc_android_pub' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - *snapshot
+      - name: Test themes on phone and tablet emulators without signing or uploading
+        run: python3 -I ci/android.py themes

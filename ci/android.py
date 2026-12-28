@@ -41,17 +41,23 @@ def digest(path):
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
-def inputs():
-    tag = os.environ["GITHUB_REF_NAME"].split("+", 1)[0]
-    if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-rc\.[0-9]+)?", tag):
-        raise ValueError()
+def inputs(*, themes=False):
     text = Path("app/build.gradle").read_text(encoding="utf-8")
     versions = re.findall(r"""(?m)^\s*versionName\s+['"]([^'"]+)['"]\s*$""", text)
     codes = re.findall(r"(?m)^\s*versionCode\s+([1-9][0-9]*)\s*$", text)
     commit = (ROOT / "source.sha").read_text(encoding="ascii").strip()
-    if versions != [tag[1:]] or len(codes) != 1 or not re.fullmatch("[0-9a-f]{40}", commit):
+    if len(versions) != 1 or len(codes) != 1 or not re.fullmatch("[0-9a-f]{40}", commit):
         raise ValueError()
-    return tag[1:], codes[0], commit
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-rc\.[0-9]+)?", versions[0]):
+        raise ValueError()
+    if themes:
+        if (os.environ["GITHUB_EVENT_NAME"] != "workflow_dispatch" or
+                os.environ["GITHUB_REPOSITORY"] != "mywinc/my_winc_android_pub" or
+                os.environ["GITHUB_REF"] != "refs/heads/main"):
+            raise ValueError()
+    elif os.environ["GITHUB_REF_NAME"].split("+", 1)[0] != "v" + versions[0]:
+        raise ValueError()
+    return versions[0], codes[0], commit
 
 
 def windows(temp, java):
@@ -107,7 +113,7 @@ def check_reports():
     print(f"Passed {total-skipped} unit tests, skipped {skipped}", flush=True)
 
 
-def exercise(temp, home, sdk):
+def exercise(temp, home, sdk, *, themes=False):
     stage("loopback SSH fixture")
     # Do not export private test paths into the public runner's GITHUB_ENV.
     fixture = temp / "ssh-fixture.env"
@@ -131,7 +137,14 @@ def exercise(temp, home, sdk):
         run("sudo", "-n", "chown", str(os.getuid()), "/dev/kvm")
         run(sdk, "emulator", "system-images;android-35;google_apis;x86_64")
         stage("phone, tablet, rotation, SSH and assistant tests")
-        run("bash", "tools/emulator.sh", extra=env, timeout=1080)
+        report = run("bash", "tools/emulator.sh", extra=env, timeout=1080)
+        if themes:
+            stage("theme coverage on both devices")
+            # Limit public output to the two device labels and their preset counts.
+            counts = re.findall(rb"Theme checks passed on (phone|pad) \(([1-9][0-9]{0,3}) presets saved, system\)", report)
+            if {device for device, _ in counts} != {b"phone", b"pad"} or len({n for _, n in counts}) != 1:
+                raise ValueError()
+            print(f"Passed theme checks for {int(counts[0][1])} presets on phone and tablet", flush=True)
     finally:
         run("bash", "tools/ssh-fixture.sh", "stop", extra=env)
         fixture.unlink(missing_ok=True)
@@ -174,18 +187,19 @@ def main():
     os.chdir(ROOT / "work")
     temp = Path(os.environ["RUNNER_TEMP"])
     java = Path(os.environ["JAVA_HOME_17_X64"]) / "bin"
-    stage("tag and application version")
-    metadata = inputs()
+    themes = sys.argv[1:] == ["themes"]
+    stage("manual scope and application version" if themes else "tag and application version")
+    metadata = inputs(themes=themes)
     if sys.argv[1:] == ["windows"] and os.name == "nt":
         windows(temp, java)
-    elif sys.argv[1:] == ["build"] and sys.platform == "linux":
+    elif (themes or sys.argv[1:] == ["build"]) and sys.platform == "linux":
         home = Path(os.environ["ANDROID_HOME"])
         sdk = home / "cmdline-tools/latest/bin/sdkmanager"
         os.environ["JAVA_HOME"] = str(java.parent)
         os.environ["PATH"] = str(java) + os.pathsep + os.environ["PATH"]
         os.environ["GRADLE_USER_HOME"] = str(temp / "mywinc-gradle")
         prepare(temp, sdk)
-        exercise(temp, home, sdk)
+        exercise(temp, home, sdk, themes=themes)
         bundle(home, *metadata)
     else:
         raise ValueError()
