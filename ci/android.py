@@ -53,17 +53,14 @@ def emulator_diagnostics(report):
         ("test finished", b"INSTRUMENTATION_CODE:"), ("test runner", b"INSTRUMENTATION_FAILED"),
         ("process crash", b"Process crashed"), ("native crash", b"Fatal signal"),
         ("renderer crash", b"Renderer process"), ("Java crash", b"FATAL EXCEPTION"),
-        ("unsupported operation", b"UnsupportedOperationException"),
         ("out of memory", b"OutOfMemoryError"), ("assertion", b"AssertionError"),
         ("storage", b"No space left"), ("security", b"SecurityException"),
         ("segfault", b"Segmentation fault"), ("host killed process", b"Killed "),
         ("emulator panic", b"PANIC:"), ("emulator fatal", b"FATAL:"),
         ("package setup", b"Unable to find instrumentation"), ("not responding", b"ANR in "),
         ("device offline", b"device offline"), ("transport", b"adb: error"),
-        ("device exited", b"device not found"), ("tool error", b"Exception occurred while executing"),
         ("crash log", b"beginning of crash"), ("test timeout", b"TimeoutException"),
         ("renderer terminated", b"Render process"), ("syntax", b"SyntaxError:"),
-        ("invalid CSS color", b"opaque sRGB"), ("clipboard or focus", b"focus"),
     ):
         if marker in report:
             print("Emulator check:", label, flush=True)
@@ -212,10 +209,9 @@ def exercise(temp, home, sdk, *, themes=False):
                 raise
             # Run both layouts from a fresh AVD after transport loss. Keep
             # incomplete screenshots out of the second run's verification.
-            stage("fresh emulator with guest graphics after device loss")
+            stage("fresh emulator after device loss")
             Path("screenshots").rename(temp / "incomplete-screens")
-            report = run("bash", "tools/emulator.sh", extra={**env, "MYWINC_GUEST_GPU": "1"},
-                         timeout=1080, diagnose=emulator_diagnostics)
+            report = run("bash", "tools/emulator.sh", extra=env, timeout=1080, diagnose=emulator_diagnostics)
         if themes:
             stage("theme coverage on both devices")
             # Limit public output to the two device labels and their preset counts.
