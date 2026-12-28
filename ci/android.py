@@ -30,7 +30,7 @@ def emulator_diagnostics(report):
                "pad-theme-light", "pad-theme-dark", "pad-portrait", "pad-narrow", "pad-restored")
     completed = [str(i + 1) for i, name in enumerate(screens) if Path(f"screenshots/{name}.png").is_file()]
     print("Emulator check: captured stages", ",".join(completed) or "none", flush=True)
-    for field, code in re.findall(rb"(?m)^(reason|status)=([0-9]{1,3})\r?$", report)[:8]:
+    for field, code in re.findall(rb"(?m)^(reason=|status=|AVD process exited: )([0-9]{1,3})\r?$", report)[:8]:
         print("Emulator check: app exit", field.decode("ascii"), int(code), flush=True)
     for name in re.findall(rb"MYWINC_STEP (phone|tablet|activity|workspace|preview|save-light|save-dark|restore)\b", report)[:16]:
         print("Emulator check: reached", name.decode("ascii"), flush=True)
@@ -56,6 +56,8 @@ def emulator_diagnostics(report):
         ("unsupported operation", b"UnsupportedOperationException"),
         ("out of memory", b"OutOfMemoryError"), ("assertion", b"AssertionError"),
         ("storage", b"No space left"), ("security", b"SecurityException"),
+        ("segfault", b"Segmentation fault"), ("host killed process", b"Killed "),
+        ("emulator panic", b"PANIC:"), ("emulator fatal", b"FATAL:"),
         ("package setup", b"Unable to find instrumentation"), ("not responding", b"ANR in "),
         ("device offline", b"device offline"), ("transport", b"adb: error"),
         ("device exited", b"device not found"), ("tool error", b"Exception occurred while executing"),
@@ -190,9 +192,30 @@ def exercise(temp, home, sdk, *, themes=False):
             run("sudo", "-n", "rm", "-rf", "--", home / "ndk")
         run("sudo", "-n", "chown", str(os.getuid()), "/dev/kvm")
         run(sdk, "emulator", "system-images;android-35;google_apis;x86_64")
+        free = shutil.disk_usage(temp).free // (1024 ** 2)
+        print(f"Emulator check: {free} MiB free", flush=True)
         stage("phone, tablet, rotation, SSH and assistant tests")
-        report = run("bash", "tools/emulator.sh", extra=env, timeout=1080,
-                     diagnose=emulator_diagnostics if themes else None)
+        lost_device = False
+
+        def diagnose(report):
+            nonlocal lost_device
+            emulator_diagnostics(report)
+            lost_device = (b"device offline" in report or b"AVD process exited:" in report) and not any(
+                marker in report for marker in (b"MYWINC_SMOKE_FAILED", b"MYWINC_APP_FAILED", b"Process crashed",
+                                                b"INSTRUMENTATION_CODE: 0"))
+
+        try:
+            report = run("bash", "tools/emulator.sh", extra=env, timeout=1080,
+                         diagnose=diagnose if themes else None)
+        except subprocess.CalledProcessError:
+            if not lost_device:
+                raise
+            # Run both layouts from a fresh AVD after transport loss. Keep
+            # incomplete screenshots out of the second run's verification.
+            stage("fresh emulator with guest graphics after device loss")
+            Path("screenshots").rename(temp / "incomplete-screens")
+            report = run("bash", "tools/emulator.sh", extra={**env, "MYWINC_GUEST_GPU": "1"},
+                         timeout=1080, diagnose=emulator_diagnostics)
         if themes:
             stage("theme coverage on both devices")
             # Limit public output to the two device labels and their preset counts.
