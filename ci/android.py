@@ -25,6 +25,15 @@ def stage(label):
 def emulator_diagnostics(report):
     # Report a bounded set of categories and test line numbers, never raw
     # exceptions, paths, screenshots, user data or emulator output.
+    screens = ("editor", "files", "settings", "iris", "phone-themes", "phone-theme-light",
+               "phone-theme-dark", "assistant-chat", "pad-landscape", "pad-assistant", "pad-themes",
+               "pad-theme-light", "pad-theme-dark", "pad-portrait", "pad-narrow", "pad-restored")
+    completed = [str(i + 1) for i, name in enumerate(screens) if Path(f"screenshots/{name}.png").is_file()]
+    print("Emulator check: captured stages", ",".join(completed) or "none", flush=True)
+    for field, code in re.findall(rb"(?m)^(reason|status)=([0-9]{1,3})\r?$", report)[:8]:
+        print("Emulator check: app exit", field.decode("ascii"), int(code), flush=True)
+    for name in re.findall(rb"MYWINC_STEP (phone|tablet|activity|workspace|preview|save-light|save-dark|restore)\b", report)[:16]:
+        print("Emulator check: reached", name.decode("ascii"), flush=True)
     for label, marker in (
         ("phone themes passed", b"Theme checks passed on phone"),
         ("tablet themes passed", b"Theme checks passed on pad"),
@@ -39,12 +48,26 @@ def emulator_diagnostics(report):
         ("keyboard", b"keyboard focus"), ("terminal", b"xterm "),
         ("timeout", b"Timed out waiting"), ("JavaScript type", b"TypeError:"),
         ("JavaScript reference", b"ReferenceError:"), ("screenshot", b"Missing screenshot:"),
+        ("app exception", b"MYWINC_APP_FAILED"), ("test exception", b"MYWINC_SMOKE_FAILED"),
+        ("test started", b"INSTRUMENTATION_STATUS:"), ("test result", b"INSTRUMENTATION_RESULT:"),
+        ("test finished", b"INSTRUMENTATION_CODE:"), ("test runner", b"INSTRUMENTATION_FAILED"),
+        ("process crash", b"Process crashed"), ("native crash", b"Fatal signal"),
+        ("renderer crash", b"Renderer process"), ("Java crash", b"FATAL EXCEPTION"),
+        ("unsupported operation", b"UnsupportedOperationException"),
+        ("out of memory", b"OutOfMemoryError"), ("assertion", b"AssertionError"),
+        ("storage", b"No space left"), ("security", b"SecurityException"),
+        ("package setup", b"Unable to find instrumentation"), ("not responding", b"ANR in "),
+        ("device offline", b"device offline"), ("transport", b"adb: error"),
+        ("device exited", b"device not found"), ("tool error", b"Exception occurred while executing"),
+        ("crash log", b"beginning of crash"), ("test timeout", b"TimeoutException"),
+        ("renderer terminated", b"Render process"), ("syntax", b"SyntaxError:"),
+        ("invalid CSS color", b"opaque sRGB"), ("clipboard or focus", b"focus"),
     ):
         if marker in report:
             print("Emulator check:", label, flush=True)
     for name, line in re.findall(rb"(SmokeRunner|TabletChecks)\.java:(\d{1,4})\)", report)[:6]:
         print("Location", "phone" if name == b"SmokeRunner" else "tablet", int(line), flush=True)
-    for line, column in re.findall(rb"<anonymous>:(\d{1,4}):(\d{1,4})", report)[:6]:
+    for line, column in re.findall(rb"(?:<anonymous>|VM\d*|:):(\d{1,4}):(\d{1,4})", report)[:6]:
         print(f"Location JS {int(line)}:{int(column)}", flush=True)
 
 
@@ -61,6 +84,7 @@ def run(*args, extra=None, timeout=600, diagnose=None):
         output.seek(0)
         report = output.read(1024 * 1024)
         if proc.returncode and diagnose:
+            print("Emulator check: exit status", proc.returncode, flush=True)
             diagnose(report)
         proc.check_returncode()
         return report
