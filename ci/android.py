@@ -166,7 +166,7 @@ def check_reports():
     print(f"Passed {total-skipped} unit tests, skipped {skipped}", flush=True)
 
 
-def exercise(temp, home, sdk, *, themes=False):
+def exercise(temp, home, sdk):
     stage("loopback SSH fixture")
     # Do not export private test paths into the public runner's GITHUB_ENV.
     fixture = temp / "ssh-fixture.env"
@@ -197,13 +197,17 @@ def exercise(temp, home, sdk, *, themes=False):
         def diagnose(report):
             nonlocal lost_device
             emulator_diagnostics(report)
-            lost_device = (b"device offline" in report or b"AVD process exited:" in report) and not any(
-                marker in report for marker in (b"MYWINC_SMOKE_FAILED", b"MYWINC_APP_FAILED", b"Process crashed",
-                                                b"INSTRUMENTATION_CODE: 0"))
+            # A crash or assertion takes precedence over a later ADB disconnect.
+            offline = re.search(rb"(?m)^(?:AVD process exited: [0-9]{1,3}|"
+                                rb"(?:(?:adb: |error: )[^\r\n]*)?\bdevice offline)\r?$", report)
+            lost_device = offline is not None and not any(marker in report for marker in (
+                b"MYWINC_SMOKE_FAILED", b"MYWINC_APP_FAILED", b"Process crashed",
+                b"INSTRUMENTATION_CODE: 0", b"INSTRUMENTATION_FAILED", b"AssertionError",
+                b"FATAL EXCEPTION", b"Fatal signal", b"ANR in ",
+            ))
 
         try:
-            report = run("bash", "tools/emulator.sh", extra=env, timeout=1080,
-                         diagnose=diagnose if themes else None)
+            report = run("bash", "tools/emulator.sh", extra=env, timeout=1080, diagnose=diagnose)
         except subprocess.CalledProcessError:
             if not lost_device:
                 raise
@@ -212,13 +216,12 @@ def exercise(temp, home, sdk, *, themes=False):
             stage("fresh emulator after device loss")
             Path("screenshots").rename(temp / "incomplete-screens")
             report = run("bash", "tools/emulator.sh", extra=env, timeout=1080, diagnose=emulator_diagnostics)
-        if themes:
-            stage("theme coverage on both devices")
-            # Limit public output to the two device labels and their preset counts.
-            counts = re.findall(rb"Theme checks passed on (phone|pad) \(([1-9][0-9]{0,3}) presets saved, system\)", report)
-            if {device for device, _ in counts} != {b"phone", b"pad"} or len({n for _, n in counts}) != 1:
-                raise ValueError()
-            print(f"Passed theme checks for {int(counts[0][1])} presets on phone and tablet", flush=True)
+        stage("theme coverage on both devices")
+        # Limit public output to the two device labels and their preset counts.
+        counts = re.findall(rb"Theme checks passed on (phone|pad) \(([1-9][0-9]{0,3}) presets saved, system\)", report)
+        if {device for device, _ in counts} != {b"phone", b"pad"} or len({n for _, n in counts}) != 1:
+            raise ValueError()
+        print(f"Passed theme checks for {int(counts[0][1])} presets on phone and tablet", flush=True)
     finally:
         run("bash", "tools/ssh-fixture.sh", "stop", extra=env)
         fixture.unlink(missing_ok=True)
@@ -273,7 +276,7 @@ def main():
         os.environ["PATH"] = str(java) + os.pathsep + os.environ["PATH"]
         os.environ["GRADLE_USER_HOME"] = str(temp / "mywinc-gradle")
         prepare(temp, sdk)
-        exercise(temp, home, sdk, themes=themes)
+        exercise(temp, home, sdk)
         bundle(home, *metadata)
     else:
         raise ValueError()
